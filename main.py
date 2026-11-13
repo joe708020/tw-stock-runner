@@ -390,54 +390,86 @@ def get_holdings():
 
 
 # ====================== 大盤四象限 ======================
+# FinMind 櫃買指數候選 (dataset, data_id)，依序嘗試；官方若調整代碼只需改這裡
+FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
+FINMIND_TPEX_CANDIDATES = [
+    ("TaiwanStockPrice", "TPEx"),
+    ("TaiwanStockPrice", "櫃買指數"),
+    ("TaiwanStockTotalReturnIndex", "TPEx"),
+]
+
+
+def _finmind_rows_to_df(rows):
+    """FinMind 回傳 rows → 與 yfinance 同格式 DataFrame（DatetimeIndex；Open/High/Low/Close）"""
+    raw = pd.DataFrame(rows)
+    if raw.empty or "date" not in raw.columns:
+        raise Exception("FinMind 回傳格式異常：無 date 欄位")
+    cols = {c.lower(): c for c in raw.columns}
+
+    def pick(*names):
+        for n in names:
+            if n in cols:
+                return pd.to_numeric(raw[cols[n]], errors="coerce")
+        return None
+
+    close = pick("close", "price")
+    if close is None:
+        raise Exception(f"FinMind 回傳格式異常：找不到收盤欄位 {list(raw.columns)}")
+    open_ = pick("open")
+    high = pick("max", "high")
+    low = pick("min", "low")
+
+    df = pd.DataFrame({"Close": close})
+    if open_ is not None and high is not None and low is not None:
+        df["Open"], df["High"], df["Low"] = open_, high, low
+    else:
+        print("⚠️ FinMind 該資料集僅有收盤價，OHLC 以收盤填補（下影線比例將為 0）")
+        df["Open"] = df["High"] = df["Low"] = close
+
+    df.index = pd.to_datetime(raw["date"])
+    df.index.name = "Date"
+    df = df[["Open", "High", "Low", "Close"]]
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    # 剔除休市/無效資料（開高低收為 0 或缺值）
+    df = df.dropna()
+    df = df[(df[["Open", "High", "Low", "Close"]] > 0).all(axis=1)]
+    return df
+
+
 def fetch_real_tpex_index(days=65):
     """
-    從櫃買中心(TPEx)官方「櫃買指數歷史資料」API 抓取真實櫃買指數，
-    轉成與 yfinance 相同結構的 DataFrame（Index=日期；欄位 Open/High/Low/Close）。
-
-    注意：官方月報僅提供「收盤指數」，無開高低。因此 Open/High/Low 以收盤價填補，
-    後續下影線比例會自然為 0.0（fetch_index_metrics 對無振幅 K 棒已有防呆處理），
-    不影響收盤、均線、乖離率計算。
-    資料不足或失敗時一律拋出例外，由呼叫端退回 download_daily()。
+    以 FinMind v4 API 取得真實櫃買指數日 K，轉為與 yfinance 相同結構的 DataFrame
+    （Index=DatetimeIndex；欄位 Open/High/Low/Close）。
+    可選環境變數 FINMIND_TOKEN（未設定則走匿名額度）。
+    任何失敗、格式異常或有效資料 < 25 筆 → 拋出例外，由呼叫端依序退回 yfinance ^TWOII → 006201.TWO。
     """
     today = datetime.datetime.now(TZ).date()
     start = today - datetime.timedelta(days=days)
-    headers = {"User-Agent": "Mozilla/5.0"}
+    token = os.environ.get("FINMIND_TOKEN", "").strip()
 
-    # 需涵蓋的月份（由舊到新）
-    months, y, m = [], start.year, start.month
-    while (y, m) <= (today.year, today.month):
-        months.append((y, m))
-        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
-
-    records = []
-    for y, m in months:
-        url = (f"https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_index/"
-               f"st41_result.php?l=zh-tw&o=json&d={y - 1911}/{m:02d}")
-        res = requests.get(url, headers=headers, timeout=10)
-        res.raise_for_status()
-        for row in res.json().get("aaData", []):
-            # 欄位：日期(民國 115/11/13)、成交股數、成交金額、筆數、櫃買指數、漲跌
-            ds = str(row[0]).strip().replace("*", "")
-            parts = ds.split("/")
-            if len(parts) != 3:
-                continue
-            close_v = to_float(row[4])
-            if close_v is None:
-                continue
-            date = datetime.date(int(parts[0]) + 1911, int(parts[1]), int(parts[2]))
-            if date >= start:
-                records.append((pd.Timestamp(date), close_v))
-
-    if len(records) < 25:
-        raise RuntimeError(f"TPEx 櫃買指數資料不足（{len(records)} 筆）")
-
-    df = pd.DataFrame(records, columns=["Date", "Close"]).drop_duplicates("Date")
-    df = df.set_index("Date").sort_index()
-    df["Open"] = df["Close"]
-    df["High"] = df["Close"]
-    df["Low"] = df["Close"]
-    return df[["Open", "High", "Low", "Close"]]
+    errors = []
+    for dataset, data_id in FINMIND_TPEX_CANDIDATES:
+        try:
+            params = {
+                "dataset": dataset,
+                "data_id": data_id,
+                "start_date": start.strftime("%Y-%m-%d"),
+                "end_date": today.strftime("%Y-%m-%d"),
+            }
+            if token:
+                params["token"] = token
+            res = requests.get(FINMIND_URL, params=params, timeout=15)
+            res.raise_for_status()
+            body = res.json()
+            if body.get("status") not in (200, None):
+                raise Exception(f"FinMind status={body.get('status')} msg={body.get('msg')}")
+            df = _finmind_rows_to_df(body.get("data") or [])
+            if len(df) < 25:
+                raise Exception(f"有效資料不足（{len(df)} 筆）")
+            return df
+        except Exception as e:
+            errors.append(f"{dataset}/{data_id}: {e}")
+    raise Exception("FinMind 櫃買指數抓取失敗 → " + " | ".join(errors))
 
 
 def fetch_index_metrics(ticker):
