@@ -390,9 +390,68 @@ def get_holdings():
 
 
 # ====================== 大盤四象限 ======================
+def fetch_real_tpex_index(days=65):
+    """
+    從櫃買中心(TPEx)官方「櫃買指數歷史資料」API 抓取真實櫃買指數，
+    轉成與 yfinance 相同結構的 DataFrame（Index=日期；欄位 Open/High/Low/Close）。
+
+    注意：官方月報僅提供「收盤指數」，無開高低。因此 Open/High/Low 以收盤價填補，
+    後續下影線比例會自然為 0.0（fetch_index_metrics 對無振幅 K 棒已有防呆處理），
+    不影響收盤、均線、乖離率計算。
+    資料不足或失敗時一律拋出例外，由呼叫端退回 download_daily()。
+    """
+    today = datetime.datetime.now(TZ).date()
+    start = today - datetime.timedelta(days=days)
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    # 需涵蓋的月份（由舊到新）
+    months, y, m = [], start.year, start.month
+    while (y, m) <= (today.year, today.month):
+        months.append((y, m))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+    records = []
+    for y, m in months:
+        url = (f"https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_index/"
+               f"st41_result.php?l=zh-tw&o=json&d={y - 1911}/{m:02d}")
+        res = requests.get(url, headers=headers, timeout=10)
+        res.raise_for_status()
+        for row in res.json().get("aaData", []):
+            # 欄位：日期(民國 115/11/13)、成交股數、成交金額、筆數、櫃買指數、漲跌
+            ds = str(row[0]).strip().replace("*", "")
+            parts = ds.split("/")
+            if len(parts) != 3:
+                continue
+            close_v = to_float(row[4])
+            if close_v is None:
+                continue
+            date = datetime.date(int(parts[0]) + 1911, int(parts[1]), int(parts[2]))
+            if date >= start:
+                records.append((pd.Timestamp(date), close_v))
+
+    if len(records) < 25:
+        raise RuntimeError(f"TPEx 櫃買指數資料不足（{len(records)} 筆）")
+
+    df = pd.DataFrame(records, columns=["Date", "Close"]).drop_duplicates("Date")
+    df = df.set_index("Date").sort_index()
+    df["Open"] = df["Close"]
+    df["High"] = df["Close"]
+    df["Low"] = df["Close"]
+    return df[["Open", "High", "Low", "Close"]]
+
+
 def fetch_index_metrics(ticker):
     """下載指數日 K，計算收盤、漲跌幅、5/10/20MA、均線狀態描述、20日乖離率與下影線比例"""
-    df = download_daily(ticker, days=65)
+    df = None
+    if ticker == "^TWOII":
+        # 櫃買指數：無條件優先走官方 TPEx；失敗才退回 yfinance
+        try:
+            df = fetch_real_tpex_index(days=65)
+        except Exception as e:
+            print(f"⚠️ TPEx 官方櫃買指數抓取失敗，退回 yfinance：{e}")
+            df = None
+    if df is None:
+        df = download_daily(ticker, days=65)
     if df is None or len(df) < 25:
         return None
     close = df["Close"].dropna()
@@ -423,14 +482,16 @@ def fetch_index_metrics(ticker):
     else:
         lower_shadow_ratio = 0.0  # 一字線/無振幅，視為無下影線
 
+    ma20_display = round(ma20, 2)  # 月線實際點數（供戰報顯示）
+
     if c_close >= ma5 and c_close >= ma10 and c_close >= ma20:
-        status_str = "站穩 5/10/20MA 多頭攻擊"
+        status_str = f"站穩 5/10/20MA 多頭攻擊（月線 {ma20_display}）"
     elif c_close >= ma10 and c_close >= ma20:
-        status_str = "跌破 5MA 短線小歇，守穩 10MA/月線"
+        status_str = f"跌破 5MA 短線小歇，守穩 10MA/月線({ma20_display})"
     elif c_close < ma10 and c_close >= ma20:
-        status_str = "跌破 10MA 整理，月線(20MA)有守"
+        status_str = f"跌破 10MA 整理，月線({ma20_display})有守"
     else:
-        status_str = "跌破月線(20MA) 結構轉弱"
+        status_str = f"跌破月線({ma20_display}) 結構轉弱"
 
     return {
         "close": c_close, "pct": pct,
@@ -449,8 +510,10 @@ def get_market_stage():
     """【第 0 層】雙指數四象限總開關（含落底止跌紫燈），回傳 (燈號, 診斷文字)"""
     try:
         tw = fetch_index_metrics("^TWII")
+        otc_label = "櫃買指數"
         otc = fetch_index_metrics("^TWOII")
-        if otc is None:  # 櫃買指數偶發缺資料 → 以富櫃50 ETF 備援
+        if otc is None:  # 真實櫃買指數雙重失效 → 以富櫃50 ETF 備援，並在戰報明確標示
+            otc_label = "櫃買(備援ETF 006201)"
             otc = fetch_index_metrics("006201.TWO")
         if tw is None or otc is None:
             return "GREEN", "⚠️ 指數歷史數據讀取異常，系統預設維持常規運作"
@@ -459,7 +522,7 @@ def get_market_stage():
         otc_pct = f"{'+' if otc['pct'] > 0 else ''}{otc['pct']}%"
         summary = (
             f"📈 加權指數：{round(tw['close'], 1)} ({tw_pct})｜{tw['status_str']}\n"
-            f"🚀 櫃買指數：{round(otc['close'], 2)} ({otc_pct})｜{otc['status_str']}"
+            f"🚀 {otc_label}：{round(otc['close'], 2)} ({otc_pct})｜{otc['status_str']}"
         )
 
         if tw["broken"] and otc["broken"]:
