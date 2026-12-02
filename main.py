@@ -63,6 +63,14 @@ TPEX_IDX_IT = 10        # 投信買賣超(股)
 
 TZ = pytz.timezone("Asia/Taipei")
 SEP = "=" * 22
+
+# 選股濾網參數
+MIN_INST_BUY_LOTS = 300        # 法人單日最低買超門檻（張）
+MAX_BIAS_20 = 0.08             # 20 日均線正乖離率上限（8%）
+MAX_UPPER_SHADOW_RATIO = 0.40  # 當日 K 棒上影線佔全振幅比例上限（40%）
+MAX_STOP_LOSS_PCT = 0.07       # 單筆最大停損上限（7%）
+YELLOW_VOL_RATIO = 2.5         # 黃燈量增門檻：當日量 ≥ 前 5 日均量倍數
+YELLOW_MAX_UPPER_SHADOW = 0.10 # 黃燈「光頭紅K」上影線比例上限（10%）
 # ======================================================
 
 
@@ -625,8 +633,13 @@ def scan_candidates(market_stage, stock_names, exclude_codes=()):
             today_f_buy = inst['foreign_buy']
             today_it_buy = inst['it_buy']
 
-            # 【初步過濾】：若無法人買盤 (投信沒買 且 外資沒買)，直接跳過，節省 YFinance 下載時間
-            if today_f_buy <= 0 and today_it_buy <= 0:
+            # 【初步過濾】：外資或投信單日買超達標，或土洋合買合計達標才放行（下載前執行，節省 YFinance 時間）
+            if not (
+                today_f_buy >= MIN_INST_BUY_LOTS
+                or today_it_buy >= MIN_INST_BUY_LOTS
+                or (today_f_buy > 0 and today_it_buy > 0
+                    and today_f_buy + today_it_buy >= MIN_INST_BUY_LOTS)
+            ):
                 continue
 
             df = download_daily(sym, days=60)
@@ -636,7 +649,12 @@ def scan_candidates(market_stage, stock_names, exclude_codes=()):
             if len(close) < 22:
                 continue
 
+            k_open = float(df["Open"].iloc[-1])
+            k_high = float(df["High"].iloc[-1])
+            k_low = float(df["Low"].iloc[-1])
             c_close = float(close.iloc[-1])
+            if any(pd.isna(v) or v <= 0 for v in (k_open, k_high, k_low, c_close)):
+                continue
             prev_close = float(close.iloc[-2])
             is_otc = sym.endswith(".TWO")
 
@@ -646,6 +664,31 @@ def scan_candidates(market_stage, stock_names, exclude_codes=()):
 
             if c_close < ma20:  # 技術防守過濾 (月線之下不玩)
                 continue
+
+            bias_20 = (c_close - ma20) / ma20  # 月線正乖離過大不追
+            if bias_20 > MAX_BIAS_20:
+                continue
+
+            k_range = k_high - k_low  # 防出貨長上影線
+            if k_range > 0:
+                upper_shadow_ratio = (k_high - max(k_open, c_close)) / k_range
+            else:
+                upper_shadow_ratio = 0.0  # 一字線/無振幅
+            if upper_shadow_ratio > MAX_UPPER_SHADOW_RATIO:
+                continue
+
+            if market_stage == "YELLOW":  # 極限防禦門檻：三項須同時滿足
+                if not (today_f_buy > 0 and today_it_buy > 0):  # 土洋合買
+                    continue
+                vol = df["Volume"]
+                today_vol = float(vol.iloc[-1])
+                avg_vol_5 = float(vol.iloc[-6:-1].mean())
+                if any(pd.isna(v) or v <= 0 for v in (today_vol, avg_vol_5)):
+                    continue
+                if today_vol < avg_vol_5 * YELLOW_VOL_RATIO:  # 量增不足
+                    continue
+                if not (c_close > k_open and upper_shadow_ratio <= YELLOW_MAX_UPPER_SHADOW):  # 光頭紅K
+                    continue
 
             score = 40
             reasons = []
@@ -676,9 +719,9 @@ def scan_candidates(market_stage, stock_names, exclude_codes=()):
                 score += 15
                 reasons.append("多頭排列")
 
-            buy_price = round(c_close, 2)
-            stop_price = round(ma20, 2)
-            risk = max(c_close - ma20, 0)
+            buy_price = round(k_high, 2)  # 突破今日最高價才進場
+            stop_price = round(max(ma20, buy_price * (1 - MAX_STOP_LOSS_PCT)), 2)  # 月線與 -7% 取高者
+            risk = max(buy_price - stop_price, 0)
             target = round(buy_price + risk * 2.0, 2)
             pct = round((c_close - prev_close) / prev_close * 100, 2)
 
