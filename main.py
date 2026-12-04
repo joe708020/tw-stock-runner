@@ -3,7 +3,8 @@
 全台股量化選股與防衛戰報（整合版）
 整合 stock_runner.py（四象限大盤 + 選股）與 ptt_thermometer.py（PTT 溫度計），
 並串接 Google Sheets 庫存，依 PRD 輸出順序：
-  1.【大盤四象限診斷】 2.【🛡️ 現有庫存健檢】 3.【🏆 明日新標的推薦】 4.【🚨 主力倒貨警戒區】
+  1.【大盤四象限診斷】 2.【🛡️ 現有庫存健檢】 3.【🏆 明日新標的推薦】
+  4.【💰 明日低價新標的推薦 (百元以下)】 5.【🚨 主力倒貨警戒區】
 
 升級：動態全市場股票池 + 真實三大法人籌碼（TWSE T86 / TPEx）。
 新增：落底止跌（紫燈）判定 —— 雙指數破線但負乖離過大 + 長下影線 → 破底翻試單機制。
@@ -12,7 +13,7 @@
   LINE_TOKEN                    LINE Messaging API Channel Access Token
   LINE_USER_ID                  (選填) 有填 → Push；沒填 → Broadcast
   GOOGLE_SERVICE_ACCOUNT_JSON   服務帳戶金鑰 JSON 全文（或改用 GOOGLE_APPLICATION_CREDENTIALS 指向檔案路徑）
-  SHEET_WORKSHEET               (選填) 工作表名稱，預設第一個分頁
+  SHEET_WORKSHEET               (選填) 工作表名稱，預設「持股健檢」，找不到才退回第一個分頁
 
 注意：試算表需「共用」給服務帳戶的 client_email（檢視者即可）。
 安裝：pip install requests beautifulsoup4 pytz yfinance pandas numpy gspread google-auth
@@ -25,6 +26,7 @@ import json
 import time
 import datetime
 from io import StringIO
+from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR, ROUND_CEILING
 
 import pytz
 import requests
@@ -39,10 +41,12 @@ LINE_USER_ID = os.environ.get("LINE_USER_ID", "").strip()
 
 SHEET_ID = "1e7cSItMfq6bOai1BEwBWic0gLVGX9QTKzvoomjyEOBM"
 SHEET_WORKSHEET = os.environ.get("SHEET_WORKSHEET", "").strip()
+DEFAULT_WORKSHEET = "持股健檢"
 
 MAX_HOLDINGS = 5          # 庫存達此檔數 → 停止推播新標的
-MAX_NEW_PICKS = 6         # 新標的推播絕對上限
-QUOTA_MAP = {"GREEN": 10, "BLUE": 6, "YELLOW": 1, "PURPLE": 1, "RED": 0}  # 燈號配額（再與 MAX_NEW_PICKS 取小）
+# 雙榜燈號配額（大盤文案與推播檔數的唯一來源）
+MAIN_QUOTA_MAP = {"GREEN": 5, "BLUE": 3, "YELLOW": 1, "PURPLE": 1, "RED": 0}
+LOW_PRICE_QUOTA_MAP = {"GREEN": 5, "BLUE": 3, "YELLOW": 1, "PURPLE": 1, "RED": 0}
 
 POS_WORDS = ['噴', '多', '賺', '目標價', '買', '加碼', '歐印', 'all in', '財富自由',
              '舒服', '漲停', '進場', '抄底', '紅']
@@ -71,6 +75,17 @@ MAX_UPPER_SHADOW_RATIO = 0.40  # 當日 K 棒上影線佔全振幅比例上限�
 MAX_STOP_LOSS_PCT = 0.07       # 單筆最大停損上限（7%）
 YELLOW_VOL_RATIO = 2.5         # 黃燈量增門檻：當日量 ≥ 前 5 日均量倍數
 YELLOW_MAX_UPPER_SHADOW = 0.10 # 黃燈「光頭紅K」上影線比例上限（10%）
+
+# 紫燈風控紀律文案
+PURPLE_RISK_NOTE = ("💡 風控紀律：目前為破底翻試單，雙榜標的僅供二擇一、合計最多試單 1 檔（動用單筆資金即可）；"
+                    "若隔日跌破今日低點請無條件停損。")
+
+# 百元以下低價榜
+LOW_PRICE_MIN = 15.0                  # 百元以下低價榜最低股價（避開雞蛋水餃股）
+LOW_PRICE_MAX = 100.0                 # 百元以下低價榜股價上限（不含 100 元）
+LOW_PRICE_MIN_INST_AMOUNT = 15_000_000  # 低價榜法人單日淨買超金額門檻（1,500 萬台幣）
+LOW_PRICE_MIN_AVG_VOL_5_LOTS = 1000   # 低價榜近 5 日均量門檻（1,000 張）
+LOW_PRICE_MIN_STOP_PCT = 0.03         # 低價榜最小停損緩衝空間（3%）
 # ======================================================
 
 
@@ -94,6 +109,23 @@ def normalize_code(v):
     if s.isdigit() and len(s) < 4:
         s = s.zfill(4)
     return s
+
+
+def _tw_tick_size(price):
+    """台股（TWSE/TPEx）股票升降單位"""
+    for upper, tick in ((10, "0.01"), (50, "0.05"), (100, "0.1"), (500, "0.5"), (1000, "1")):
+        if price < upper:
+            return Decimal(tick)
+    return Decimal("5")
+
+
+def round_tw_tick(price, mode="nearest"):
+    """依台股升降單位對齊價位；mode：nearest（四捨五入）/ floor（向下）/ ceil（向上）"""
+    rounding = {"nearest": ROUND_HALF_UP, "floor": ROUND_FLOOR, "ceil": ROUND_CEILING}[mode]
+    # 先收斂到小數 6 位，消除 46.50000000000001 之類的浮點誤差
+    d = Decimal(str(round(float(price), 6)))
+    tick = _tw_tick_size(d)
+    return float((d / tick).to_integral_value(rounding=rounding) * tick)
 
 
 def download_daily(sym, days=65):
@@ -332,23 +364,41 @@ def get_ptt_sentiment(stock_codes, stock_names=None, pages=15):
 HEADER_ALIASES = {
     "code": ["代號", "股票代號", "代碼", "股號", "code", "symbol"],
     "name": ["名稱", "股票名稱", "股名", "name"],
-    "cost": ["成本", "成本價", "買進成本", "平均成本", "cost"],
-    "stop": ["原始停損價", "停損價", "停損", "原始停損", "stop"],
+    "cost": ["實際買進價格", "買進價格", "成本", "成本價", "買進成本", "平均成本", "cost"],
+    "lots": ["買進張數", "張數", "持股張數", "股數", "lots", "qty"],
+    "stop": ["原始跌破停損價", "原始停損價", "跌破停損價", "停損價", "停損", "原始停損", "stop"],
+    "target": ["原始目標停利價", "目標停利價", "停利價", "目標價", "target"],
 }
+
+# 模糊比對時的排除字詞，避免停損/停利欄位互相誤抓
+HEADER_EXCLUDES = {"stop": ("停利", "目標"), "target": ("停損",)}
+
+
+def _clean_header(h):
+    """移除所有空白與換行後轉小寫"""
+    return re.sub(r"\s+", "", str(h)).lower()
 
 
 def _find_col(headers, key):
-    norm = [h.strip().lower() for h in headers]
-    for alias in HEADER_ALIASES[key]:
-        if alias.lower() in norm:
-            return norm.index(alias.lower())
+    norm = [_clean_header(h) for h in headers]
+    aliases = [_clean_header(a) for a in HEADER_ALIASES[key]]
+    # 第一階段：精準比對
+    for alias in aliases:
+        if alias in norm:
+            return norm.index(alias)
+    # 第二階段：模糊包含比對
+    excludes = HEADER_EXCLUDES.get(key, ())
+    for alias in aliases:
+        for i, h in enumerate(norm):
+            if alias in h and not any(x in h for x in excludes):
+                return i
     return None
 
 
 def get_holdings():
     """
     讀取 Google Sheets「現有庫存」。
-    回傳 list[dict]：[{'code','name','cost','stop'}, ...]；讀取失敗回傳 (None)。
+    回傳 list[dict]：[{'code','name','cost','lots','stop','target'}, ...]；讀取失敗回傳 (None)。
     """
     try:
         import gspread
@@ -366,7 +416,14 @@ def get_holdings():
 
         gc = gspread.authorize(creds)
         sh = gc.open_by_key(SHEET_ID)
-        ws = sh.worksheet(SHEET_WORKSHEET) if SHEET_WORKSHEET else sh.sheet1
+        if SHEET_WORKSHEET:
+            ws = sh.worksheet(SHEET_WORKSHEET)
+        else:
+            try:
+                ws = sh.worksheet(DEFAULT_WORKSHEET)
+            except gspread.exceptions.WorksheetNotFound:
+                ws = sh.sheet1
+                print(f"⚠️ 找不到工作表『{DEFAULT_WORKSHEET}』，退回第一個分頁『{ws.title}』")
         rows = ws.get_all_values()
         if not rows:
             return []
@@ -375,6 +432,9 @@ def get_holdings():
         idx = {k: _find_col(headers, k) for k in HEADER_ALIASES}
         if idx["code"] is None:
             raise RuntimeError(f"找不到『代號』欄位，現有標題：{headers}")
+
+        # 欄位若以「股」為單位（股數），換算為張
+        lots_in_shares = idx["lots"] is not None and "股數" in _clean_header(headers[idx["lots"]])
 
         holdings = []
         for r in rows[1:]:
@@ -385,11 +445,16 @@ def get_holdings():
             code = normalize_code(cell("code"))
             if not code:
                 continue
+            lots = to_float(cell("lots"))
+            if lots is not None and lots_in_shares:
+                lots = lots / 1000
             holdings.append({
                 "code": code,
                 "name": cell("name").strip(),
                 "cost": to_float(cell("cost")),
+                "lots": lots,
                 "stop": to_float(cell("stop")),
+                "target": to_float(cell("target")),
             })
         return holdings
     except Exception as e:
@@ -546,6 +611,10 @@ def fetch_index_metrics(ticker):
     }
 
 
+def _quota_text(stage):
+    return f"主榜 {MAIN_QUOTA_MAP[stage]} 檔＋低價榜 {LOW_PRICE_QUOTA_MAP[stage]} 檔"
+
+
 def get_market_stage():
     """【第 0 層】雙指數四象限總開關（含落底止跌紫燈），回傳 (燈號, 診斷文字)"""
     try:
@@ -556,7 +625,7 @@ def get_market_stage():
             otc_label = "櫃買(備援ETF 006201)"
             otc = fetch_index_metrics("006201.TWO")
         if tw is None or otc is None:
-            return "GREEN", "⚠️ 指數歷史數據讀取異常，系統預設維持常規運作"
+            return "GREEN", f"⚠️ 指數歷史數據讀取異常，系統預設維持常規運作（推播上限：{_quota_text('GREEN')}）"
 
         tw_pct = f"{'+' if tw['pct'] > 0 else ''}{tw['pct']}%"
         otc_pct = f"{'+' if otc['pct'] > 0 else ''}{otc['pct']}%"
@@ -574,13 +643,14 @@ def get_market_stage():
             if is_purple:
                 return "PURPLE", (
                     f"🟣【紫燈：極度超跌｜主力換手試單區】大盤負乖離過大且出現長下影線。"
-                    f"啟動極端反彈試單機制，嚴格限制推播 1 檔。\n{summary}\n"
+                    f"\n💡 系統決策：啟動極端反彈試單機制，嚴格限制推播上限：{_quota_text('PURPLE')}（雙榜僅供二擇一，合計最多試單 1 檔）。\n{summary}\n"
                     f"📉 乖離/下影線：加權 {tw['bias_20']}% / {tw['lower_shadow_ratio']}｜"
                     f"櫃買 {otc['bias_20']}% / {otc['lower_shadow_ratio']}"
                 )
             return "RED", (
                 f"🔴【紅燈：覆巢之下｜雙指數破線修正段】\n{summary}\n"
-                f"💡 系統決策：內外資同步撤退、系統性風險高！強制關閉個股推播（上限 0 檔），建議保留 100% 現金空手觀望！"
+                f"💡 系統決策：內外資同步撤退、系統性風險高！強制關閉個股推播（上限：{_quota_text('RED')}），"
+                f"建議保留 100% 現金空手觀望！"
             )
 
         if (not tw["broken"] and otc["broken"]) or (tw["below_ma5"] and otc["below_ma5"]):
@@ -588,23 +658,23 @@ def get_market_stage():
             return "YELLOW", (
                 f"🟡【黃燈：防禦警戒｜{sub}】\n{summary}\n"
                 f"💡 系統決策：嚴防中小型股假突破真出貨！啟動極限防禦門檻（量增≥2.5倍+土洋合買+光頭紅K），"
-                f"最多只推播「1 檔」供觀察（建議資金 0%~30%）。"
+                f"推播上限：{_quota_text('YELLOW')}，僅供觀察（建議資金 0%~30%）。"
             )
 
         if tw["close"] < tw["ma10"] and otc["strong"]:
             return "BLUE", (
                 f"🔵【藍燈：內資作帳盤｜權值休兵、中小活絡】\n{summary}\n"
                 f"💡 系統決策：外資調節大型權值股，但內資主力積極點火中小型股！不封殺上市強勢股，"
-                f"並啟動「投信/上櫃作帳加分傾斜」，精選推播上限 6 檔（建議資金 40%~50%）。"
+                f"並啟動「投信/上櫃作帳加分傾斜」，推播上限：{_quota_text('BLUE')}（建議資金 40%~50%）。"
             )
 
         return "GREEN", (
             f"🟢【綠燈：雙頭馬車｜內外資齊攻段】\n{summary}\n"
             f"💡 系統決策：加權與櫃買多頭結構健康、內外資同步做多！維持常規波段選股，"
-            f"推播上限 10 檔（建議資金 50%~75%）。"
+            f"推播上限：{_quota_text('GREEN')}（建議資金 50%~75%）。"
         )
     except Exception as e:
-        return "GREEN", f"⚠️ 大盤解析異常 ({e})，系統預設維持常規運作"
+        return "GREEN", f"⚠️ 大盤解析異常 ({e})，系統預設維持常規運作（推播上限：{_quota_text('GREEN')}）"
 
 
 # ====================== 量化選股 ======================
@@ -690,6 +760,15 @@ def scan_candidates(market_stage, stock_names, exclude_codes=()):
                 if not (c_close > k_open and upper_shadow_ratio <= YELLOW_MAX_UPPER_SHADOW):  # 光頭紅K
                     continue
 
+            # 法人淨買超（張 / 元）與近 5 日均量（張；yfinance Volume 單位為股）
+            net_inst_lots = today_f_buy + today_it_buy
+            inst_buy_amount = net_inst_lots * 1000 * c_close
+            avg_vol_5_lots = 0.0
+            if "Volume" in df.columns:
+                v = df["Volume"].iloc[-6:-1].mean() / 1000.0
+                if not pd.isna(v):
+                    avg_vol_5_lots = float(v)
+
             score = 40
             reasons = []
 
@@ -719,10 +798,10 @@ def scan_candidates(market_stage, stock_names, exclude_codes=()):
                 score += 15
                 reasons.append("多頭排列")
 
-            buy_price = round(k_high, 2)  # 突破今日最高價才進場
-            stop_price = round(max(ma20, buy_price * (1 - MAX_STOP_LOSS_PCT)), 2)  # 月線與 -7% 取高者
+            buy_price = round_tw_tick(k_high, mode="nearest")  # 突破今日最高價才進場
+            stop_price = round_tw_tick(max(ma20, buy_price * (1 - MAX_STOP_LOSS_PCT)), mode="floor")  # 月線與 -7% 取高者
             risk = max(buy_price - stop_price, 0)
-            target = round(buy_price + risk * 2.0, 2)
+            target = round_tw_tick(buy_price + risk * 2.0, mode="nearest")
             pct = round((c_close - prev_close) / prev_close * 100, 2)
 
             results.append({
@@ -736,12 +815,46 @@ def scan_candidates(market_stage, stock_names, exclude_codes=()):
                 "buy": buy_price,
                 "stop": stop_price,
                 "target": target,
+                "ma20": ma20,
+                "inst_buy_amount": inst_buy_amount,
+                "net_inst_lots": net_inst_lots,
+                "avg_vol_5_lots": avg_vol_5_lots,
             })
         except Exception:
             continue
 
-    results.sort(key=lambda x: x["score"], reverse=True)
+    results.sort(key=_rank_key, reverse=True)
     return results
+
+
+def _rank_key(x):
+    """總分優先；同分時法人淨買超金額高者在前"""
+    return (x["score"], x["inst_buy_amount"])
+
+
+def build_low_price_list(buy_list):
+    """由主榜候選分流出百元以下低價榜（不與主榜去重，不修改原 dict）"""
+    low = []
+    for c in buy_list:
+        if not (
+            LOW_PRICE_MIN <= c["close"] < LOW_PRICE_MAX
+            and c["inst_buy_amount"] >= LOW_PRICE_MIN_INST_AMOUNT
+            and c["avg_vol_5_lots"] >= LOW_PRICE_MIN_AVG_VOL_5_LOTS
+        ):
+            continue
+        lp_buy = round_tw_tick(c["buy"], mode="nearest")
+        stop_ceiling = lp_buy * (1 - LOW_PRICE_MIN_STOP_PCT)  # 至少距進場 -3%
+        stop_floor = lp_buy * (1 - MAX_STOP_LOSS_PCT)         # 最深 -7%
+        lp_stop = round_tw_tick(max(min(c["ma20"], stop_ceiling), stop_floor), mode="floor")
+        lp_risk = max(lp_buy - lp_stop, 0)
+
+        item = c.copy()
+        item.update(buy=lp_buy, stop=lp_stop,
+                    target=round_tw_tick(lp_buy + lp_risk * 2.0, mode="nearest"))
+        item["reasons"] = c["reasons"] + [f"法人淨買約 {c['inst_buy_amount'] / 10_000:,.0f} 萬"]
+        low.append(item)
+    low.sort(key=_rank_key, reverse=True)
+    return low
 
 
 # ====================== 庫存健檢 ======================
@@ -755,18 +868,30 @@ def check_holdings(holdings, market_stage, ptt_map, stock_names):
         name = h["name"] or stock_names.get(code, "未知")
         cost = h["cost"]
         orig_stop = h["stop"]
+        lots = h.get("lots")
+        orig_target = h.get("target")
         ptt_status = ptt_map.get(code, {}).get("status", STATUS_NONE)
         is_panic = ptt_status == STATUS_PANIC
 
         cost_str = f"{cost:g}" if cost is not None else "未填"
         stop_str = f"{orig_stop:g}" if orig_stop is not None else "未填"
-        lines.append(f"{i}. {code} {name} (成本: {cost_str})")
-
         df, _ = resolve_df(code)
         today_low = today_close = None
         if df is not None:
             today_low = round(float(df["Low"].iloc[-1]), 2)
             today_close = round(float(df["Close"].iloc[-1]), 2)
+            today_low = None if pd.isna(today_low) else today_low
+            today_close = None if pd.isna(today_close) else today_close
+
+        has_pnl = cost is not None and cost > 0 and today_close is not None
+        if has_pnl:
+            ret = (today_close - cost) / cost * 100
+            lines.append(f"{i}. {code} {name} (成本: {cost_str}｜現價: {today_close:g}｜{ret:+.2f}%)")
+            if lots is not None and lots > 0:
+                pnl = round((today_close - cost) * lots * 1000)
+                lines.append(f"   💰 估算未實現損益：{pnl:+,} 元（{lots:g} 張，未計手續費與稅）")
+        else:
+            lines.append(f"{i}. {code} {name} (成本: {cost_str})")
 
         flags = []
 
@@ -791,9 +916,25 @@ def check_holdings(holdings, market_stage, ptt_map, stock_names):
         # 已實際跌破原始停損 → 額外硬性提醒（紀律優先）
         if orig_stop is not None and today_close is not None and today_close < orig_stop:
             lines.append(f"   ⛔ 收盤 {today_close:g} 已跌破原始停損 {orig_stop:g}，請依紀律執行出場！")
+        if orig_target is not None and orig_target > 0 and today_close is not None and today_close >= orig_target:
+            lines.append(f"   🎯 收盤 {today_close:g} 已達原始目標停利 {orig_target:g}，可依紀律分批停利或移動停利！")
         if ptt_map.get(code, {}).get("count", 0) > 0:
             p = ptt_map[code]
             lines.append(f"   📣 PTT：{p['count']} 篇｜{ptt_status}｜多({p['pos']})/空({p['neg']})")
+    return lines
+
+
+# ====================== 戰報排版 ======================
+def format_picks(picks):
+    """主榜與低價榜共用的個股顯示格式"""
+    lines = []
+    for rank, s in enumerate(picks, 1):
+        lines.append(f"第 {rank} 名：{s['code']} {s['name']} [{s['market_tag']}] (收 {s['close']}, {s['pct']}%)")
+        lines.append(f"  🔍 原因：{' / '.join(s['reasons'])}")
+        lines.append(f"  👉 突破進場：{s['buy']:g}")
+        lines.append(f"  🛑 跌破停損：{s['stop']:g}")
+        lines.append(f"  🎯 目標停利：{s['target']:g}")
+        lines.append("")
     return lines
 
 
@@ -882,8 +1023,10 @@ def main():
             c["reasons"].append("[🧊散戶恐慌錯殺，留意籌碼換手]")
         buy_list.append(c)
 
-    quota = min(QUOTA_MAP.get(stage, 10), MAX_NEW_PICKS)
-    picks = buy_list[:quota]
+    main_quota = MAIN_QUOTA_MAP.get(stage, 0)
+    low_quota = LOW_PRICE_QUOTA_MAP.get(stage, 0)
+    picks = buy_list[:main_quota]
+    low_picks = build_low_price_list(buy_list)[:low_quota]
 
     # ---------------- 組合戰報（嚴格依序） ----------------
     out = [f"📊 【{today_str} 全台股量化選股與防衛戰報】", ""]
@@ -902,7 +1045,7 @@ def main():
     out += [SEP, ""]
 
     # 3. 明日新標的推薦
-    out.append("【🏆 明日新標的推薦】 (確認防守後，才看進攻)")
+    out.append(f"【🏆 明日新標的推薦】 (全市場強勢榜｜上限 {main_quota} 檔)")
     if holdings_failed:
         out.append("⏸️ 因庫存資料無法確認，暫停新標的推薦。")
     elif position_full:
@@ -918,21 +1061,32 @@ def main():
             reason = "今日無標的通過嚴格多因子共振健檢。"
         out.append(f"💡 今日選股結果：{reason}建議空手觀望。")
         if stage == "PURPLE":
-            out.append("💡 風控紀律：目前為破底翻試單，建議動用單筆資金即可（最多握有1檔），若隔日跌破今日低點請無條件停損。")
+            out.append(PURPLE_RISK_NOTE)
     else:
-        for rank, s in enumerate(picks, 1):
-            out.append(f"第 {rank} 名：{s['code']} {s['name']} [{s['market_tag']}] (收 {s['close']}, {s['pct']}%)")
-            out.append(f"  🔍 原因：{' / '.join(s['reasons'])}")
-            out.append(f"  👉 突破進場：{s['buy']}")
-            out.append(f"  🛑 跌破停損：{s['stop']}")
-            out.append(f"  🎯 目標停利：{s['target']}")
-            out.append("")
+        out += format_picks(picks)
         out.append("💡 風控提醒：隔日開盤直接跳空大漲 >2% 或未過突破價皆放棄不追；同時持股以 5 檔為限。")
         if stage == "PURPLE":
-            out.append("💡 風控紀律：目前為破底翻試單，建議動用單筆資金即可（最多握有1檔），若隔日跌破今日低點請無條件停損。")
+            out.append(PURPLE_RISK_NOTE)
     out += [SEP, ""]
 
-    # 4. 主力倒貨警戒區
+    # 4. 百元以下低價榜
+    out.append(
+        f"【💰 明日低價新標的推薦 (百元以下)】 ({LOW_PRICE_MIN:g}~{LOW_PRICE_MAX - 0.1:g}元｜"
+        f"法人淨買超≥{LOW_PRICE_MIN_INST_AMOUNT / 10_000:.0f}萬｜上限 {low_quota} 檔)"
+    )
+    if not scan_new:
+        out.append("⏸️ 同主榜：本次暫停新標的推薦。")
+    elif not low_picks:
+        out.append(
+            f"💡 今日無百元以下標的通過法人金額（≥{LOW_PRICE_MIN_INST_AMOUNT / 10_000:.0f}萬）"
+            f"與流動性（均量≥{LOW_PRICE_MIN_AVG_VOL_5_LOTS}張）檢核。"
+        )
+    else:
+        out += format_picks(low_picks)
+        out.append("💡 風控提醒：同一檔若雙榜皆入選，請擇一價位執行，勿重複下單。")
+    out += [SEP, ""]
+
+    # 5. 主力倒貨警戒區
     out.append("【🚨 主力倒貨警戒區 (PTT極度過熱)】")
     out.append("(量化系統選出，但散戶過熱，系統強制鎖定)")
     if danger_list:
