@@ -1,0 +1,58 @@
+name: 台股盤前熔斷推播
+
+on:
+  # 台北時間週一至週五 06:50（UTC 週日至週四 22:50）
+  schedule:
+    - cron: "50 22 * * 0-4"
+
+  # GitHub 網頁手動執行（也可給 cron-job.org 透過 API 精準觸發）
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只印出訊息，不發送 LINE"
+        type: boolean
+        default: false
+      mock_red:
+        description: "注入紅燈模擬數據（測試排版）"
+        type: boolean
+        default: false
+
+  # 與主戰報相同的外部觸發方式（cron-job.org → repository_dispatch）
+  repository_dispatch:
+    types: [trigger-pre-market-guard]
+
+concurrency:
+  group: pre-market-guard
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 取得程式碼
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: 安裝依賴套件
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 執行盤前熔斷判定與推播
+        env:
+          LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+          IN_MOCK_RED: ${{ inputs.mock_red }}
+        run: |
+          ARGS=""
+          if [ "$IN_DRY_RUN" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          if [ "$IN_MOCK_RED" = "true" ]; then ARGS="$ARGS --mock-red"; fi
+          echo "執行參數：${ARGS:-（無）}"
+          python pre_market_guard.py $ARGS
