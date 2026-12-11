@@ -1,9 +1,9 @@
 name: 台股盤前熔斷推播
 
 on:
-  # 台北時間週一至週五 06:50（UTC 週日至週四 22:50）
-  schedule:
-    - cron: "50 22 * * 0-4"
+    # 改由 cron-job.org 準時 07:00 觸發，停用 GitHub 原生排程避免重複推播
+    # schedule:
+    #   - cron: "50 22 * * 0-4"
 
   # GitHub 網頁手動執行（也可給 cron-job.org 透過 API 精準觸發）
   workflow_dispatch:
