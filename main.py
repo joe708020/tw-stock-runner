@@ -196,11 +196,11 @@ def _to_lots(s):
 
 
 def _request_json(url, label):
-    """節流 + 重試一次；失敗回傳 None"""
-    for attempt in range(2):
-        time.sleep(API_SLEEP if attempt == 0 else 3)
+    """節流 + 最多嘗試 3 次（失敗後等 2 秒、4 秒）；失敗回傳 None"""
+    for attempt, wait in enumerate((API_SLEEP, 2, 4)):
+        time.sleep(wait)
         try:
-            res = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+            res = requests.get(url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
             res.raise_for_status()
             return res.json()
         except Exception as e:
@@ -220,11 +220,12 @@ def _tables(res):
 
 def _date_mismatch(res, d):
     """回應若附資料日期且與要求日期不同（櫃買假日可能回傳最近一日），視為無資料"""
-    raw = str(res.get("date") or res.get("reportDate") or "").strip()
-    if not raw:
-        return False
-    got = parse_tw_date(raw)
-    return got is not None and got != d
+    raws = [res.get("date"), res.get("reportDate")]
+    tables = res.get("tables")
+    if tables and isinstance(tables[0], dict):
+        raws.append(tables[0].get("date"))
+    return any(got is not None and got != d
+               for got in (parse_tw_date(str(raw).strip()) for raw in raws if raw))
 
 
 def _fetch_twse_inst(d):
@@ -286,14 +287,15 @@ def _fetch_tpex_inst(d):
             failed = True
             continue
         if _date_mismatch(res, d):
-            return {}
+            return None if failed else {}  # 前一網址失敗時，不可當成假日
         rows = next((r for _, r in _tables(res) if r), None)
         if not rows:
-            return {}
+            return None if failed else {}
         parsed = _parse_tpex_rows(rows)
         if parsed is None:
-            print(f"⚠️ TPEx 法人欄位版面與預期不符 {d}，請檢查 TPEX_IDX_* 設定")
-            return None
+            print(f"⚠️ TPEx 法人欄位版面與預期不符 {d}，改試下一個網址（持續發生請檢查 TPEX_IDX_*）")
+            failed = True
+            continue
         return parsed
     return None if failed else {}
 
@@ -1303,9 +1305,16 @@ def check_holdings(holdings, market_stage, ptt_map, stock_names):
         # 規則 3-1：大盤 YELLOW / RED / PURPLE → 停損上調至今日最低價
         elif weak_market:
             low_str = f"{today_low:g}" if today_low is not None else "(今日最低價取得失敗)"
-            flags.append(
-                f"[🛡️ 獲利保護機制啟動] 大盤轉弱，停損價上調至今日最低價 {low_str} 元。"
-            )
+            if orig_stop is None or (today_low is not None and today_low > orig_stop):
+                flags.append(
+                    f"[🛡️ 獲利保護機制啟動] 大盤轉弱，停損價上調至今日最低價 {low_str} 元。"
+                )
+            else:  # 停損只能往上調，不可往下
+                reason = (f"今日最低價 {low_str} 元未高於原停損" if today_low is not None
+                          else "今日最低價取得失敗")
+                flags.append(
+                    f"[🛡️ 獲利保護機制啟動] 大盤轉弱，維持原始停損價 {stop_str} 元（{reason}）。"
+                )
 
         if not flags:
             flags.append(f"[✅ 持股正常] 續抱，原始停損價 {stop_str} 元。")
@@ -1424,7 +1433,7 @@ def check_sources():
 
 # ====================== 主流程 ======================
 def main(dry_run=False):
-    today_str = datetime.date.today().strftime("%m/%d")
+    today_str = datetime.datetime.now(TZ).strftime("%m/%d")
     stock_names = get_stock_names()
 
     # 【1】大盤四象限
