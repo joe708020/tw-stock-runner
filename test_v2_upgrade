@@ -198,5 +198,88 @@ class Guard(unittest.TestCase):
         self.assertIn("取得失敗", self.run_live(({}, False)))
 
 
+class TpexResilience(unittest.TestCase):
+    DAY = D(2026, 12, 23)
+
+    @staticmethod
+    def payload(valid=True):
+        row = ["6488", "n"] + ["0"] * 22
+        row[4] = row[10] = "3,000,000"
+        row[13] = "400,000"
+        row[23] = "3,400,000" if valid else "1"
+        return {"tables": [{"date": "115/12/23", "data": [row]}]}
+
+    def fetch(self, *responses):
+        with mock.patch.object(main, "_request_json", side_effect=list(responses)) as req:
+            return quiet(main._fetch_tpex_inst, self.DAY), req.call_count
+
+    def test_backup_url_after_bad_layout(self):
+        self.assertEqual(self.fetch(self.payload(False), self.payload()), ({"6488": (3000, 400)}, 2))
+
+    def test_backup_url_after_timeout(self):
+        self.assertEqual(self.fetch(None, self.payload()), ({"6488": (3000, 400)}, 2))
+
+    def test_failure_is_not_a_holiday(self):
+        self.assertIsNone(self.fetch(self.payload(False), self.payload(False))[0])
+        self.assertIsNone(self.fetch(None, {"tables": []})[0])
+
+    def test_nested_date_mismatch(self):
+        self.assertTrue(main._date_mismatch({"tables": [{"date": "115/12/22"}]}, self.DAY))
+        self.assertTrue(main._date_mismatch({"date": "20261223", "tables": [{"date": "115/12/22"}]}, self.DAY))
+        self.assertFalse(main._date_mismatch({"tables": [{"date": "115/12/23"}]}, self.DAY))
+
+    def test_three_attempts_with_backoff(self):
+        with mock.patch.object(main.requests, "get", side_effect=TimeoutError) as get, \
+                mock.patch.object(main.time, "sleep") as sleep:
+            self.assertIsNone(quiet(main._request_json, "u", "x"))
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(get.call_args.kwargs["timeout"], 25)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [main.API_SLEEP, 2, 4])
+
+
+class HoldingStop(unittest.TestCase):
+    def text(self, low, orig_stop, stage="YELLOW"):
+        df = pd.DataFrame({"Low": [low], "Close": [78.0]})
+        holding = {"code": "1111", "name": "x", "cost": 80.0, "lots": 1, "stop": orig_stop, "target": None}
+        with mock.patch.object(main, "resolve_df", return_value=(df, "1111.TW")):
+            return "\n".join(main.check_holdings([holding], stage, {}, {}))
+
+    def test_never_lowered(self):
+        for low in (75.7, 76.0, float("nan")):
+            text = self.text(low, 76.0)
+            self.assertIn("維持原始停損價 76 元", text)
+            self.assertNotIn("上調", text)
+
+    def test_raised(self):
+        self.assertIn("上調至今日最低價 77 元", self.text(77.0, 76.0))
+        self.assertIn("上調至今日最低價 75.7 元", self.text(75.7, None))
+
+
+class GuardNetwork(unittest.TestCase):
+    def test_naive_bars_localized(self):
+        now = main.TZ.localize(dt.datetime(2026, 12, 23, 10, 0))
+        idx = pd.date_range("2026-12-23 09:00", periods=12, freq="5min")  # 無時區
+        df = pd.DataFrame({k: [100.0] * 12 for k in ("Open", "High", "Low", "Close", "Volume")}, index=idx)
+        with mock.patch.object(guard.yf, "download", return_value=df):
+            out = guard.fetch_bars({"code": "2330", "market_tag": "上市"}, now.date())
+        self.assertIsNotNone(out.index.tz)
+        self.assertEqual(guard.calc_vwap(out, {}, now), (100.0, False))
+
+    def test_mis_cookie_then_retry(self):
+        session = mock.MagicMock()
+        empty, full = mock.MagicMock(), mock.MagicMock()
+        empty.json.return_value = {"msgArray": []}
+        full.json.return_value = {"msgArray": [{"c": "2330", "z": "100", "d": "20261223"}]}
+        session.get.side_effect = [None, empty, None, full]
+        with mock.patch.object(guard.requests, "Session", return_value=session), \
+                mock.patch.object(guard.time, "sleep") as sleep:
+            quotes, ok = quiet(guard.fetch_mis, [{"code": "2330", "market_tag": "上市"}])
+        self.assertTrue(ok)
+        self.assertEqual(quotes["2330"]["current"], 100.0)
+        self.assertEqual([c.args[0] for c in session.get.call_args_list],
+                         [guard.MIS_HOME, guard.MIS_URL] * 2)
+        sleep.assert_called_once_with(1.5)
+
+
 if __name__ == "__main__":
     unittest.main()
