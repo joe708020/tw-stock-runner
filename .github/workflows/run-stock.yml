@@ -6,6 +6,23 @@ on:
     types: [trigger-stock-runner]
   # 允許在 GitHub 網頁上手動按按鈕執行 (方便測試)
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只印出戰報，不發 LINE、不更新名單"
+        type: boolean
+        default: false
+      check_sources:
+        description: "只檢查法人/融資資料源"
+        type: boolean
+        default: false
+
+# 讓排程結束後能把監控名單推回 repo
+permissions:
+  contents: write
+
+concurrency:
+  group: stock-runner
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -31,4 +48,21 @@ jobs:
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           SHEET_WORKSHEET: "持股健檢" # 如果你的試算表有特定分頁名稱，請在這裡修改；若無則刪除此行或留空
-        run: python main.py
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+          IN_CHECK: ${{ inputs.check_sources }}
+        run: |
+          ARGS=""
+          if [ "$IN_DRY_RUN" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          if [ "$IN_CHECK" = "true" ]; then ARGS="$ARGS --check-sources"; fi
+          python main.py $ARGS
+
+      - name: 提交監控名單
+        run: |
+          [ -f data/latest_watchlist.json ] || exit 0
+          git add data/latest_watchlist.json
+          if git diff --cached --quiet; then echo "名單無變更"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update latest_watchlist.json"
+          git pull --rebase
+          git push
