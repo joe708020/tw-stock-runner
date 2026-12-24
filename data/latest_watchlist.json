@@ -1,0 +1,28 @@
+{
+  "generated_date": "2026-12-23",
+  "market_stage": "GREEN",
+  "items": [
+    {
+      "code": "2330",
+      "name": "台積電",
+      "market_tag": "上市",
+      "list_type": "主榜",
+      "score": 85,
+      "prev_close": 2065.0,
+      "buy": 2080.0,
+      "stop": 1950.0,
+      "target": 2340.0
+    },
+    {
+      "code": "6488",
+      "name": "環球晶",
+      "market_tag": "上櫃",
+      "list_type": "主榜",
+      "score": 80,
+      "prev_close": 350.0,
+      "buy": 355.0,
+      "stop": 330.0,
+      "target": 405.0
+    }
+  ]
+}
