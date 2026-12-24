@@ -1,0 +1,202 @@
+# -*- coding: utf-8 -*-
+"""python -m unittest test_v2_upgrade -v（完全離線，不連網、不推播）"""
+import contextlib
+import datetime as dt
+import io
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import pandas as pd
+
+import main
+import morning_guard_10am as guard
+
+D = dt.date
+TRADE_DATES = [d.date() for d in pd.bdate_range("2026-11-02", "2026-12-23")]
+SOLD_HEADER = ["股票代號", "股票名稱", "賣出狀態", "賣出日期"]
+
+
+def quiet(fn, *a, **k):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*a, **k)
+
+
+def inst(f=0, it=0, **kw):
+    base = main._chip_metrics([(f, it)] + [(0, 0)] * 9)
+    base.update(kw)
+    return base
+
+
+def bars(last_vol, closes=None, k=None):
+    closes = closes or [50 + i * 0.1 for i in range(70)]
+    df = pd.DataFrame({"Close": closes, "Open": closes, "High": closes, "Low": closes,
+                       "Volume": [1_000_000.0] * len(closes)})
+    c = closes[-1]
+    o, h, l = k or (c * 0.98, c * 1.002, c * 0.975)
+    df.loc[df.index[-1], ["Open", "High", "Low", "Volume"]] = [o, h, l, last_vol]
+    return df
+
+
+class Cooldown(unittest.TestCase):
+    def codes(self, *rows):
+        records = quiet(main.parse_sold_rows, [SOLD_HEADER, *rows])
+        return main.get_cooldown_codes(records, TRADE_DATES)
+
+    def test_multiple_stops_use_latest(self):
+        rows = [["2330", "A", "停損", "2026-12-18"], ["2330", "A", "停損出場", "2026/11/02"]]
+        self.assertEqual(self.codes(*rows), {"2330"})
+
+    def test_take_profit_ignored(self):
+        self.assertEqual(self.codes(["2317", "B", "停利", "2026-12-22"],
+                                    ["2303", "C", "平倉", "2026-12-22"]), set())
+
+    def test_ten_day_boundary_across_weekends(self):
+        # 含 12/23 往前第 10 個交易日 = 12/10
+        self.assertEqual(self.codes(["1111", "", "停損賣出", "115/12/10"],
+                                    ["2222", "", "停損", " 2026/12/09 "]), {"1111"})
+
+    def test_bad_date_and_leading_zero(self):
+        self.assertEqual(self.codes(["50", "", "停損", "2026-12-22"],
+                                    ["3333", "", "停損", "昨天"]), {"0050"})
+
+    def test_sold_records_not_counted_as_holdings(self):
+        holdings = [{"code": str(1000 + i), "name": "x", "cost": None, "lots": None,
+                     "stop": None, "target": None} for i in range(4)]
+        sent, scanned = [], {}
+
+        def scan(stage, names, exclude, meta):
+            scanned["exclude"] = set(exclude)
+            return []
+
+        with mock.patch.multiple(
+                main, get_stock_names=lambda: {}, get_market_stage=lambda: ("GREEN", "m"),
+                get_holdings=lambda: holdings, scan_candidates=scan,
+                get_stop_loss_records=lambda: {"9999": D.today()},
+                get_cooldown_codes=lambda *a: {"9999"},
+                get_ptt_sentiment=lambda *a: {}, resolve_df=lambda c: (None, None),
+                send_line_message=sent.append, write_watchlist=lambda *a, **k: None):
+            quiet(main.main)
+        self.assertIn("9999", scanned["exclude"])       # 4 檔庫存未滿 → 仍有掃描
+        self.assertNotIn("9999", sent[0])               # 不出現在健檢
+        self.assertNotIn("持股上限", sent[0])
+
+
+class Chips(unittest.TestCase):
+    def test_opposing_trade_rejected(self):
+        self.assertFalse(main.passes_chip_filter(inst(f=-3000, it=400, net_inst_5d=100)))
+
+    def test_one_day_firework_rejected(self):
+        self.assertFalse(main.passes_chip_filter(inst(f=500, net_inst_5d=-10)))
+        self.assertTrue(main.passes_chip_filter(inst(f=500, net_inst_5d=10)))
+
+    def test_metrics(self):
+        m = main._chip_metrics([(10, 50), (0, 30), (-100, 0), (5, -10), (1, -5), (0, 0), (0, -20)])
+        self.assertEqual((m["net_inst_5d"], m["buy_days_5d"], m["consec_buy_days"]), (-19, 2, 2))
+        self.assertTrue(m["is_it_first_buy"])
+
+    def test_tpex_layout_guard(self):
+        row = ["6488", "n"] + ["0"] * 22
+        row[4] = row[10] = "3,000,000"
+        row[13] = "400,000"
+        row[23] = "3,400,000"
+        self.assertEqual(main._parse_tpex_rows([row]), {"6488": (3000, 400)})
+        row[23] = "1"
+        self.assertIsNone(main._parse_tpex_rows([row]))
+
+    def test_margin_tables(self):
+        twse = {"tables": [{"fields": ["項目", "今日餘額"], "data": [["融資", "1"]]},
+                           {"fields": ["代號", "名稱", "買進", "賣出", "現金償還", "前日餘額", "今日餘額", "今日餘額"],
+                            "data": [["2330", "n", "0", "0", "0", "9", "1,200", "7"]]}]}
+        tpex = {"aaData": [["6488", "n", "9", "0", "0", "0", "800"]]}
+        self.assertEqual(main._parse_margin(twse), {"2330": 1200.0})
+        self.assertEqual(main._parse_margin(tpex), {"6488": 800.0})
+
+
+class Scoring(unittest.TestCase):
+    def score(self, i, df, margin):
+        return main.score_stock(i, df, margin, {"ret_5d": -0.05, "ret_20d": -0.05},
+                                False, "GREEN")
+
+    def test_ranking(self):
+        locked = self.score(inst(100, 300, buy_days_5d=5, consec_buy_days=5),
+                            bars(2_000_000), -0.03)[0]
+        giant = self.score(inst(5000, 0, buy_days_5d=3), bars(60_000_000 / 60, k=(56.8, 57.5, 55)), 0.0)[0]
+        daytrade = self.score(inst(600, 0, buy_days_5d=1), bars(8_000_000), 0.08)[0]
+        self.assertGreater(locked, giant)
+        self.assertGreater(giant, daytrade)
+        self.assertLessEqual(locked, 100)
+
+    def test_missing_margin_scores_zero(self):
+        i, df = inst(400, 0), bars(2_000_000)
+        self.assertEqual(self.score(i, df, None)[0], self.score(i, df, 0.03)[0])
+        self.assertNotIn("融資", " ".join(self.score(i, df, None)[1]))
+
+    def test_margin_fetch_failure_degrades(self):
+        with mock.patch.object(main, "_fetch_margin_day", side_effect=RuntimeError("x")):
+            self.assertEqual(quiet(main.fetch_margin_change_5d, {"TW": TRADE_DATES[::-1][:10]}), {})
+
+    def test_tie_break_by_volume_ratio(self):
+        a = {"score": 50, "inst_vol_ratio": 0.2, "inst_buy_amount": 1}
+        b = {"score": 50, "inst_vol_ratio": 0.01, "inst_buy_amount": 9e9}
+        self.assertGreater(main._rank_key(a), main._rank_key(b))
+
+
+class Watchlist(unittest.TestCase):
+    PICK = {"code": "6214", "name": "n", "market_tag": "上市", "score": 92, "close": 192,
+            "buy": 195, "stop": 182, "target": 221}
+
+    def test_dedupe_and_red(self):
+        data = main.build_watchlist("GREEN", [self.PICK], [self.PICK])
+        self.assertEqual([i["list_type"] for i in data["items"]], ["雙榜"])
+        self.assertEqual(main.build_watchlist("RED", [self.PICK], [])["items"], [])
+
+    def test_dry_run_does_not_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "w.json")
+            quiet(main.write_watchlist, {"items": []}, True, path)
+            self.assertFalse(os.path.exists(path))
+            quiet(main.write_watchlist, {"items": []}, False, path)
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), {"items": []})
+
+
+class Guard(unittest.TestCase):
+    def test_mock_dry_run_never_pushes(self):
+        with mock.patch.object(guard, "send_line_message") as send:
+            text = quiet(guard.run, dry_run=False, mock=True)
+        send.assert_not_called()
+        for mark, name in (("🚨", "模擬開高走低"), ("⚠️", "模擬噴出"), ("✅", "模擬健康"), ("⏳", "模擬盤整")):
+            section = text.split(mark, 1)[1].split("👉")[0]
+            self.assertIn(name, section)
+
+    def test_stale(self):
+        today = D(2027, 2, 15)
+        self.assertFalse(guard.is_stale(D(2027, 2, 3), today, D(2027, 2, 3)))   # 長連假
+        self.assertTrue(guard.is_stale(D(2027, 2, 2), today, D(2027, 2, 3)))    # 昨晚沒更新
+        self.assertTrue(guard.is_stale(D(2027, 2, 3), today, None))
+
+    def test_mis_mid_price(self):
+        q = guard.parse_mis({"z": "-", "a": "101_102_", "b": "99_98_", "d": "20261223"})
+        self.assertEqual((q["current"], q["date"]), (100.0, D(2026, 12, 23)))
+
+    def run_live(self, mis_result):
+        watch = main.build_watchlist("GREEN", [Watchlist.PICK], [], D(2026, 12, 22))
+        now = main.TZ.localize(dt.datetime(2026, 12, 23, 10, 0))
+        with mock.patch.multiple(guard, load_watchlist=lambda: watch, fetch_bars=lambda *a: None,
+                                 get_last_trade_date=lambda t: D(2026, 12, 22),
+                                 fetch_mis=lambda items: mis_result):
+            return quiet(guard.run, dry_run=True, now=now)
+
+    def test_holiday_is_silent(self):
+        old = guard.parse_mis({"z": "190", "o": "190", "v": "5", "d": "20261222"})
+        self.assertIsNone(self.run_live(({"6214": old}, True)))
+
+    def test_source_outage_warns(self):
+        self.assertIn("取得失敗", self.run_live(({}, False)))
+
+
+if __name__ == "__main__":
+    unittest.main()
