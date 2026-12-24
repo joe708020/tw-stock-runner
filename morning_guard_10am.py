@@ -8,6 +8,7 @@
 import argparse
 import datetime
 import json
+import time
 
 import pandas as pd
 import requests
@@ -16,6 +17,7 @@ import yfinance as yf
 from main import TZ, WATCHLIST_PATH, send_line_message
 
 MIS_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
+MIS_HOME = "https://mis.twse.com.tw/stock/index.jsp"
 MAX_AGE_DAYS = 4        # 查不到最後交易日時的過期上限
 BAR_STALE_MINUTES = 20  # 5 分 K 落後超過此值 → 改用估算均價
 OVERHEAT_RATIO = 1.025
@@ -55,11 +57,17 @@ def parse_mis(msg):
 def fetch_mis(items):
     """回傳 ({code: quote}, 是否成功連線)"""
     ex_ch = "|".join(f"{'otc' if i['market_tag'] == '上櫃' else 'tse'}_{i['code']}.tw" for i in items)
+    session = requests.Session()
+    session.headers.update({"User-Agent": "Mozilla/5.0", "Referer": MIS_HOME})
     for attempt in range(3):
+        if attempt:
+            time.sleep(1.5)
         try:
-            res = requests.get(MIS_URL, params={"ex_ch": ex_ch, "json": "1", "delay": "0"}, timeout=10,
-                               headers={"User-Agent": "Mozilla/5.0",
-                                        "Referer": "https://mis.twse.com.tw/stock/index.jsp"})
+            session.get(MIS_HOME, timeout=10)  # 取得 Cookie
+        except Exception as e:
+            print(f"⚠️ MIS 首頁連線失敗（{attempt + 1}/3）：{e}")
+        try:
+            res = session.get(MIS_URL, params={"ex_ch": ex_ch, "json": "1", "delay": "0"}, timeout=10)
             res.raise_for_status()
             rows = res.json()["msgArray"]
             if rows:
@@ -78,7 +86,9 @@ def fetch_bars(item, today):
             return None
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
-        if df.index.tz is not None:
+        if df.index.tz is None:
+            df.index = df.index.tz_localize(TZ)
+        else:
             df.index = df.index.tz_convert(TZ)
         df = df[df.index.date == today].dropna(subset=["Open", "High", "Low", "Close"])
         return None if df.empty else df
