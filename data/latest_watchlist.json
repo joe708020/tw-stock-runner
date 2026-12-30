@@ -1,5 +1,17 @@
 {
-  "generated_date": "2026-12-29",
+  "generated_date": "2026-12-30",
   "market_stage": "YELLOW",
-  "items": []
+  "items": [
+    {
+      "code": "2603",
+      "name": "長榮",
+      "market_tag": "上市",
+      "list_type": "主榜",
+      "score": 75,
+      "prev_close": 269.5,
+      "buy": 270.5,
+      "stop": 257.5,
+      "target": 296.5
+    }
+  ]
 }
