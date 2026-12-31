@@ -1,17 +1,83 @@
 {
-  "generated_date": "2026-12-30",
-  "market_stage": "YELLOW",
+  "generated_date": "2026-12-31",
+  "market_stage": "GREEN",
   "items": [
     {
-      "code": "2603",
-      "name": "長榮",
+      "code": "2609",
+      "name": "陽明",
+      "market_tag": "上市",
+      "list_type": "雙榜",
+      "score": 85,
+      "prev_close": 62.7,
+      "buy": 62.9,
+      "stop": 58.7,
+      "target": 71.3
+    },
+    {
+      "code": "1513",
+      "name": "中興電",
       "market_tag": "上市",
       "list_type": "主榜",
+      "score": 80,
+      "prev_close": 148.0,
+      "buy": 149.0,
+      "stop": 138.5,
+      "target": 170.0
+    },
+    {
+      "code": "4105",
+      "name": "東洋",
+      "market_tag": "上櫃",
+      "list_type": "雙榜",
+      "score": 80,
+      "prev_close": 92.8,
+      "buy": 92.8,
+      "stop": 87.1,
+      "target": 104.0
+    },
+    {
+      "code": "3059",
+      "name": "華晶科",
+      "market_tag": "上市",
+      "list_type": "雙榜",
+      "score": 80,
+      "prev_close": 38.75,
+      "buy": 39.4,
+      "stop": 36.6,
+      "target": 45.0
+    },
+    {
+      "code": "2912",
+      "name": "統一超",
+      "market_tag": "上市",
+      "list_type": "主榜",
+      "score": 78,
+      "prev_close": 207.0,
+      "buy": 207.5,
+      "stop": 202.5,
+      "target": 217.5
+    },
+    {
+      "code": "1229",
+      "name": "聯華",
+      "market_tag": "上市",
+      "list_type": "低價榜",
       "score": 75,
-      "prev_close": 269.5,
-      "buy": 270.5,
-      "stop": 257.5,
-      "target": 296.5
+      "prev_close": 43.55,
+      "buy": 43.7,
+      "stop": 41.6,
+      "target": 47.9
+    },
+    {
+      "code": "9933",
+      "name": "中鼎",
+      "market_tag": "上市",
+      "list_type": "低價榜",
+      "score": 65,
+      "prev_close": 59.5,
+      "buy": 60.2,
+      "stop": 58.1,
+      "target": 64.4
     }
   ]
 }
