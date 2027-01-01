@@ -1,7 +1,18 @@
 {
-  "generated_date": "2026-12-31",
+  "generated_date": "2027-01-01",
   "market_stage": "GREEN",
   "items": [
+    {
+      "code": "1513",
+      "name": "中興電",
+      "market_tag": "上市",
+      "list_type": "主榜",
+      "score": 85,
+      "prev_close": 148.0,
+      "buy": 149.0,
+      "stop": 138.5,
+      "target": 170.0
+    },
     {
       "code": "2609",
       "name": "陽明",
@@ -14,15 +25,15 @@
       "target": 71.3
     },
     {
-      "code": "1513",
-      "name": "中興電",
+      "code": "1229",
+      "name": "聯華",
       "market_tag": "上市",
-      "list_type": "主榜",
+      "list_type": "雙榜",
       "score": 80,
-      "prev_close": 148.0,
-      "buy": 149.0,
-      "stop": 138.5,
-      "target": 170.0
+      "prev_close": 43.55,
+      "buy": 43.7,
+      "stop": 41.6,
+      "target": 47.9
     },
     {
       "code": "4105",
@@ -45,28 +56,6 @@
       "buy": 39.4,
       "stop": 36.6,
       "target": 45.0
-    },
-    {
-      "code": "2912",
-      "name": "統一超",
-      "market_tag": "上市",
-      "list_type": "主榜",
-      "score": 78,
-      "prev_close": 207.0,
-      "buy": 207.5,
-      "stop": 202.5,
-      "target": 217.5
-    },
-    {
-      "code": "1229",
-      "name": "聯華",
-      "market_tag": "上市",
-      "list_type": "低價榜",
-      "score": 75,
-      "prev_close": 43.55,
-      "buy": 43.7,
-      "stop": 41.6,
-      "target": 47.9
     },
     {
       "code": "9933",
